@@ -223,7 +223,7 @@ pub async fn start(
             .to_string();
         return Err(format!("docker run failed: {tail}"));
     }
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;

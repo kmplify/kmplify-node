@@ -402,7 +402,7 @@ async fn probe_gateway(client: &reqwest::Client, gateway: &str) -> Result<u16, S
 }
 
 async fn gather(cfg: &WorkerConfig, timeout: Duration) -> Preflight {
-    let client = reqwest::Client::builder()
+    let client = kmplify_node::tls::http_client()
         .timeout(timeout)
         .build()
         .unwrap_or_default();
@@ -2363,6 +2363,9 @@ fn main() {
     // First, before anything can panic: a crash leaves a report on stderr
     // and in startup-crash.log instead of a silent exit.
     kmplify_node::startup::install_panic_hook();
+    // Before any TLS client exists: aws-lc-rs as the one rustls provider,
+    // post-quantum hybrid key exchange (X25519MLKEM768) first. See src/tls.rs.
+    kmplify_node::tls::install_default_provider();
     let ran = std::thread::Builder::new()
         .name("main".into())
         .stack_size(MAIN_STACK_BYTES)

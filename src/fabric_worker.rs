@@ -519,7 +519,7 @@ pub fn request_stop(session_id: &str) -> Result<(), String> {
 pub async fn local_resident_models(ollama_base: &str) -> Vec<Value> {
     // A local engine that accepts and never answers must not hold the
     // caller: the same 5 s the worker's own probes allow.
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_default();
@@ -1199,7 +1199,7 @@ pub async fn ensure_identity(gateway_url: &str, creds_path: &Path) -> Result<Cre
             return Ok(c);
         }
     }
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1248,7 +1248,7 @@ pub async fn register_identity(
     gateway_url: &str,
     creds_path: &Path,
 ) -> Result<Credentials, String> {
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
@@ -5930,7 +5930,7 @@ async fn start_workload(
     // node was still calmly waiting. That is why a bootstrapping container
     // showed as `Up` on the provider while the consumer was told the peer
     // never finished.
-    let probe = reqwest::Client::builder()
+    let probe = crate::tls::http_client()
         .timeout(Duration::from_secs(2))
         .build()
         .expect("probe client");
@@ -6109,6 +6109,8 @@ async fn ws_open(sink: Arc<Mutex<WsSink>>, sessions: Sessions, relays: RelaySock
         return;
     };
 
+    // rustls via tungstenite: the process provider (aws-lc-rs, X25519MLKEM768 first).
+    crate::tls::install_default_provider();
     let (stream, _) = match connect_async(&url).await {
         Ok(ok) => ok,
         Err(e) => {
@@ -6434,25 +6436,71 @@ fn should_reregister(error: &str, healed_since_welcome: bool) -> bool {
     error == AUTH_REJECTED && !healed_since_welcome
 }
 
-/// The envelope key beside the node's credentials, created on first use.
-/// Deleting the file rotates the key: the next connection makes a new one and
-/// attests it, and requests sealed to the old one get `envelope_key_changed`.
-async fn load_or_create_envelope_key(creds_path: &Path) -> Option<crate::envelope::EnvelopeKey> {
+/// The envelope keys beside the node's credentials, created on first use.
+/// Deleting the file rotates both: the next connection makes new ones and
+/// attests them, and requests sealed to the old ones get
+/// `envelope_key_changed`.
+///
+/// One file, two seeds: `seed` (suite 1, X25519) and `seed_pq` (suite 2,
+/// X-Wing, protocol v5.1). A file from before suite 2 gains `seed_pq` on the
+/// next start and keeps its `seed`, so the suite 1 key and every consumer's
+/// cached copy of it stay valid; an older node reading the newer file reads
+/// `seed` and ignores the rest.
+async fn load_or_create_envelope_key(
+    creds_path: &Path,
+) -> Option<(
+    crate::envelope::EnvelopeKey,
+    Option<crate::envelope::HybridKey>,
+)> {
     let path = creds_path.parent()?.join("envelope_key.json");
+    let mut stored: Option<Value> = None;
     if let Ok(text) = tokio::fs::read_to_string(&path).await {
-        if let Some(key) = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v["seed"].as_str().map(str::to_string))
-            .and_then(|seed| crate::envelope::EnvelopeKey::from_seed_hex(&seed))
-        {
-            return Some(key);
+        match serde_json::from_str::<Value>(&text).ok().filter(|v| {
+            v["seed"]
+                .as_str()
+                .and_then(crate::envelope::EnvelopeKey::from_seed_hex)
+                .is_some()
+        }) {
+            Some(v) => stored = Some(v),
+            None => log("envelope key file is unreadable; making a new key"),
         }
-        log("envelope key file is unreadable; making a new key");
+    }
+    if let Some(v) = &stored {
+        let key = crate::envelope::EnvelopeKey::from_seed_hex(v["seed"].as_str()?)?;
+        if let Some(hybrid) = v["seed_pq"]
+            .as_str()
+            .and_then(crate::envelope::HybridKey::from_seed_hex)
+        {
+            return Some((key, Some(hybrid)));
+        }
+        // A file from before suite 2: add the X-Wing seed, keep the rest.
+        let hybrid = crate::envelope::HybridKey::generate();
+        let mut body = v.clone();
+        body["seed_pq"] = json!(hybrid.seed_hex());
+        body["created_pq"] = json!(crate::identity::now_s());
+        return match write_private(&path, body.to_string().into_bytes()).await {
+            Ok(()) => Some((key, Some(hybrid))),
+            Err(e) => {
+                // Same rule as below, for the second key only: suite 1 keeps
+                // working, suite 2 is not offered rather than offered with a
+                // key that changes on every connection.
+                log(format!(
+                    "could not store the post-quantum envelope key ({e}); offering suite 1 only"
+                ));
+                Some((key, None))
+            }
+        };
     }
     let key = crate::envelope::EnvelopeKey::generate();
-    let body = json!({"seed": key.seed_hex(), "created": crate::identity::now_s()}).to_string();
+    let hybrid = crate::envelope::HybridKey::generate();
+    let now = crate::identity::now_s();
+    let body = json!({
+        "seed": key.seed_hex(), "created": now,
+        "seed_pq": hybrid.seed_hex(), "created_pq": now,
+    })
+    .to_string();
     match write_private(&path, body.into_bytes()).await {
-        Ok(()) => Some(key),
+        Ok(()) => Some((key, Some(hybrid))),
         Err(e) => {
             // No key on disk means a new one every connection, and every
             // consumer's cached key going stale each time. Better to offer no
@@ -6807,10 +6855,12 @@ struct JobUpstreams {
     primary_openai_only: bool,
 }
 
-/// What a job needs to open a sealed request: the X25519 key, and the
+/// What a job needs to open a sealed request: the X25519 key (suite 1), the
+/// X-Wing key (suite 2, post-quantum hybrid) when it could be stored, and the
 /// identity public key that every HPKE context is bound to.
 pub struct NodeEnvelope {
     pub key: crate::envelope::EnvelopeKey,
+    pub hybrid: Option<crate::envelope::HybridKey>,
     pub node_pubkey_hex: String,
 }
 
@@ -6837,10 +6887,17 @@ fn open_sealed_job(
     use crate::envelope as env;
     let envelope = envelope.ok_or(SEALED_UNSUPPORTED)?;
     let sealed = &payload["sealed"];
-    if sealed["suite"].as_u64() != Some(env::SUITE) {
-        return Err(SEALED_UNSUPPORTED);
-    }
-    if sealed["key_id"].as_str() != Some(envelope.key.key_id().as_str()) {
+    // Suite 1 (X25519) or suite 2 (X-Wing, post-quantum hybrid): the same
+    // envelope around a different KEM, each under its own key and key id.
+    let (suite, key_id) = match sealed["suite"].as_u64() {
+        Some(env::SUITE) => (env::SUITE, envelope.key.key_id()),
+        Some(env::SUITE_HYBRID) => match &envelope.hybrid {
+            Some(h) => (env::SUITE_HYBRID, h.key_id()),
+            None => return Err(SEALED_UNSUPPORTED),
+        },
+        _ => return Err(SEALED_UNSUPPORTED),
+    };
+    if sealed["key_id"].as_str() != Some(key_id.as_str()) {
         // The one failure a client can fix: fetch the new key and seal again.
         return Err(SEALED_KEY_CHANGED);
     }
@@ -6855,16 +6912,24 @@ fn open_sealed_job(
         .and_then(env::unb64)
         .ok_or(SEALED_REFUSED)?;
     let ts = sealed["ts"].as_u64().ok_or(SEALED_REFUSED)?;
-    let (plaintext, sealer) = envelope
-        .key
-        .open(
+    let aad = env::inference_aad(kind, model, stream, ts);
+    let opened = match (suite, &envelope.hybrid) {
+        (env::SUITE_HYBRID, Some(h)) => h.open(
             &envelope.node_pubkey_hex,
             env::LANE_INFERENCE,
             &enc,
             &ct,
-            &env::inference_aad(kind, model, stream, ts),
-        )
-        .map_err(|_| SEALED_REFUSED)?;
+            &aad,
+        ),
+        _ => envelope.key.open(
+            &envelope.node_pubkey_hex,
+            env::LANE_INFERENCE,
+            &enc,
+            &ct,
+            &aad,
+        ),
+    };
+    let (plaintext, sealer) = opened.map_err(|_| SEALED_REFUSED)?;
     // AFTER it authenticated, so only a genuine request can occupy a slot in
     // the replay memory, and BEFORE anything runs: see ReplayGuard for why a
     // second run of the same request must never produce a second answer.
@@ -7328,6 +7393,8 @@ async fn session(
     // message, 16 MiB frame): the gateway enforces 16 MiB, and a node that
     // would accept more only discovers the mismatch when a large payload
     // closes the socket mid-session.
+    // rustls via tungstenite: the process provider (aws-lc-rs, X25519MLKEM768 first).
+    crate::tls::install_default_provider();
     let (ws, _) = connect_async_with_config(&ws_url, Some(gateway_ws_config()), false)
         .await
         .map_err(|e| e.to_string())?;
@@ -7354,18 +7421,32 @@ async fn session(
     // Only a node WITH an identity key offers the envelope: an encryption key
     // nobody vouches for is one a relay could substitute.
     let node_envelope: Option<Arc<NodeEnvelope>> = match creds.key() {
-        Some(identity) => load_or_create_envelope_key(&cfg.creds_path)
-            .await
-            .map(|key| {
-                Arc::new(NodeEnvelope {
-                    key,
-                    node_pubkey_hex: identity.public_hex(),
+        Some(identity) => {
+            load_or_create_envelope_key(&cfg.creds_path)
+                .await
+                .map(|(key, hybrid)| {
+                    Arc::new(NodeEnvelope {
+                        key,
+                        hybrid,
+                        node_pubkey_hex: identity.public_hex(),
+                    })
                 })
-            }),
+        }
         None => None,
     };
     let envelope_attestation = match (&node_envelope, creds.key()) {
         (Some(e), Some(identity)) => e.key.attestation(&identity, crate::identity::now_s()),
+        _ => Value::Null,
+    };
+    // Protocol v5.1: the post-quantum hybrid key (suite 2, X-Wing) BESIDE the
+    // suite 1 attestation, never instead of it: a gateway or consumer that
+    // predates it reads `envelope` as before and ignores this key.
+    let envelope_pq_attestation = match (&node_envelope, creds.key()) {
+        (Some(e), Some(identity)) => e
+            .hybrid
+            .as_ref()
+            .map(|h| h.attestation(&identity, crate::identity::now_s()))
+            .unwrap_or(Value::Null),
         _ => Value::Null,
     };
     let gpu_facts = gpu_info(cfg.accel(), cfg.max_shared_vram_mb).await;
@@ -7423,6 +7504,7 @@ async fn session(
         // v5: the key consumers may seal requests to, signed by the identity
         // key above. Null when this node has no identity key.
         "envelope": envelope_attestation,
+        "envelope_pq": envelope_pq_attestation,
         // Highest signed catalog this node holds, 0 when it trusts no
         // publisher (src/catalog.rs). Lets an operator see which nodes have
         // picked up a new catalog without asking them.
@@ -7616,7 +7698,7 @@ async fn session(
     // Telemetry gets its OWN client with a short timeout. The shared one is
     // built for long generations (600s), and reusing it here meant a wedged
     // Ollama left a 600-second task outstanding for every 10-second ping.
-    let probe_client = reqwest::Client::builder()
+    let probe_client = crate::tls::http_client()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap_or_else(|_| client.clone());
@@ -8355,7 +8437,7 @@ pub async fn run(cfg: WorkerConfig, mut stop: watch::Receiver<bool>) {
             log(format!("vector store: {loaded} collection(s) restored"));
         }
     }
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client()
         .timeout(Duration::from_secs(600))
         .build()
         .expect("reqwest client");
@@ -9921,7 +10003,7 @@ mod streamed_upload_tests {
         let relay = tokio::spawn(relay_http(
             sink,
             sessions,
-            reqwest::Client::new(),
+            crate::tls::new_http_client(),
             frame,
             Some(rx),
         ));
@@ -10013,7 +10095,7 @@ mod streamed_upload_tests {
         let relay = tokio::spawn(relay_http(
             sink,
             sessions,
-            reqwest::Client::new(),
+            crate::tls::new_http_client(),
             frame,
             Some(rx),
         ));
@@ -10389,6 +10471,9 @@ mod sealed_job_tests {
                 "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
             )
             .unwrap(),
+            // A node offering suite 1 only (before v5.1, or one that could
+            // not store the second key).
+            hybrid: None,
             node_pubkey_hex: NODE_PUBKEY.into(),
         }
     }
@@ -10404,6 +10489,131 @@ mod sealed_job_tests {
             "model": "llama3.1:8b", "stream": true,
             "sealed": {"suite": 1, "key_id": "01520b9fd72dc69a", "ts": SEALED_AT, "enc": b64("37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431"), "ct": b64("00e4c3a6a39797dfae9350fa0c89888de245e831a4d9e5f127702ae711af08b0588522efb7ba03cdae8e7c530056cc536e308460447fae3349eaa50dc27493b1d2b339036afa5169a35b401e29f43840d592f9b183e0ae978eec0d33616dbf68bebceb74c1563f0811")},
         })
+    }
+
+    /// A v5.1 node: suite 1 and the post-quantum hybrid suite 2.
+    fn envelope_hybrid() -> NodeEnvelope {
+        NodeEnvelope {
+            hybrid: crate::envelope::HybridKey::from_seed_hex(
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            ),
+            ..envelope()
+        }
+    }
+
+    /// The suite 2 job payload as the gateway forwards it, sealed by the
+    /// Python reference client (src/fixtures/envelope-suite2-python.json).
+    fn sealed_payload_hybrid() -> Value {
+        let v: Value =
+            serde_json::from_str(include_str!("fixtures/envelope-suite2-python.json")).unwrap();
+        let b64 = |k: &str| {
+            base64::engine::general_purpose::STANDARD
+                .encode(crate::functions::hex_decode(v[k].as_str().unwrap()).unwrap())
+        };
+        json!({
+            "model": "llama3.1:8b", "stream": true,
+            "sealed": {"suite": 2, "key_id": v["key_id"], "ts": SEALED_AT, "enc": b64("enc"), "ct": b64("ct")},
+        })
+    }
+
+    #[test]
+    fn a_v5_1_node_opens_both_suites_and_old_consumers_keep_working() {
+        let e = envelope_hybrid();
+        let (inner, _) = open_now(Some(&e), "chat", &sealed_payload_hybrid()).unwrap();
+        assert_eq!(inner["messages"][0]["content"], "hello node");
+        // The suite 1 request of a consumer that predates v5.1, on the same node.
+        let (inner, _) = open_now(Some(&e), "chat", &sealed_payload()).unwrap();
+        assert_eq!(inner["messages"][0]["content"], "hello node");
+        // A node without the second key: suite 2 is unsupported, not refused,
+        // so a client can tell it should fall back.
+        assert_eq!(
+            open_now(Some(&envelope()), "chat", &sealed_payload_hybrid()).err(),
+            Some(SEALED_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn a_hybrid_sealed_job_refuses_what_suite_1_refuses() {
+        let e = envelope_hybrid();
+        // Sealed to the suite 1 key id but labelled suite 2 (or the other way
+        // round): the key id of the named suite decides.
+        let mut cross = sealed_payload_hybrid();
+        cross["sealed"]["key_id"] = json!(e.key.key_id());
+        assert_eq!(
+            open_now(Some(&e), "chat", &cross).err(),
+            Some(SEALED_KEY_CHANGED)
+        );
+        let mut cross = sealed_payload();
+        cross["sealed"]["suite"] = json!(2);
+        assert_eq!(
+            open_now(Some(&e), "chat", &cross).err(),
+            Some(SEALED_KEY_CHANGED)
+        );
+        let mut swapped = sealed_payload_hybrid();
+        swapped["model"] = json!("gpt-oss:120b");
+        assert_eq!(
+            open_now(Some(&e), "chat", &swapped).err(),
+            Some(SEALED_REFUSED)
+        );
+        let mut g = guard();
+        assert!(open_sealed_job(
+            Some(&e),
+            "chat",
+            &sealed_payload_hybrid(),
+            SEALED_AT + 1,
+            &mut g
+        )
+        .is_ok());
+        assert_eq!(
+            open_sealed_job(
+                Some(&e),
+                "chat",
+                &sealed_payload_hybrid(),
+                SEALED_AT + 2,
+                &mut g
+            )
+            .err(),
+            Some(SEALED_REFUSED),
+            "replay"
+        );
+    }
+
+    /// A key file from before v5.1 gains the X-Wing seed and keeps its suite
+    /// 1 seed, so the suite 1 key every consumer cached stays valid.
+    #[tokio::test]
+    async fn an_old_key_file_gains_the_hybrid_key_and_keeps_its_suite_1_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "kmplify-envelope-keys-{}-{}",
+            std::process::id(),
+            crate::identity::now_s()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds = dir.join("credentials.json");
+        let seed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        std::fs::write(
+            dir.join("envelope_key.json"),
+            json!({"seed": seed, "created": 1}).to_string(),
+        )
+        .unwrap();
+        let (key, hybrid) = load_or_create_envelope_key(&creds).await.unwrap();
+        assert_eq!(key.seed_hex(), seed);
+        let hybrid = hybrid.expect("a second key was made and stored");
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("envelope_key.json")).unwrap())
+                .unwrap();
+        assert_eq!(stored["seed"], seed);
+        assert_eq!(stored["created"], 1);
+        assert_eq!(stored["seed_pq"], hybrid.seed_hex());
+        // The next start reads both back unchanged.
+        let (again, again_pq) = load_or_create_envelope_key(&creds).await.unwrap();
+        assert_eq!(again.key_id(), key.key_id());
+        assert_eq!(again_pq.unwrap().key_id(), hybrid.key_id());
+        // A fresh node makes both at once.
+        std::fs::remove_file(dir.join("envelope_key.json")).unwrap();
+        let (fresh, fresh_pq) = load_or_create_envelope_key(&creds).await.unwrap();
+        assert_ne!(fresh.key_id(), key.key_id());
+        assert!(fresh_pq.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10885,7 +11095,7 @@ mod document_terms_tests {
         };
         run_job(
             Arc::new(Mutex::new(sink)),
-            reqwest::Client::new(),
+            crate::tls::new_http_client(),
             upstreams,
             frame,
             job,
@@ -11024,7 +11234,7 @@ mod document_terms_tests {
         };
         run_job(
             Arc::new(Mutex::new(sink)),
-            reqwest::Client::new(),
+            crate::tls::new_http_client(),
             up,
             embed,
             job.clone(),

@@ -125,7 +125,7 @@ pub async fn fetch(gateway_url: &str, token: &str) -> Outcome {
     if let Err(e) = crate::fabric_worker::check_gateway_url(gateway_url) {
         return Outcome::Unknown(e);
     }
-    let client = match reqwest::Client::builder().timeout(ASK_TIMEOUT).build() {
+    let client = match crate::tls::http_client().timeout(ASK_TIMEOUT).build() {
         Ok(c) => c,
         Err(e) => return Outcome::Unknown(e.to_string()),
     };
