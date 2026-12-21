@@ -242,7 +242,7 @@ pub async fn probe(client: &reqwest::Client, base: &str) -> Option<Found> {
 /// A short per-probe timeout, because the common case is "nothing there" and
 /// seven refused connections should feel instant, not like seven timeouts.
 pub async fn scan() -> Vec<Found> {
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client()
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap_or_default();

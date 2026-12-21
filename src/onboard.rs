@@ -825,7 +825,7 @@ async fn probe_custom(io: &Io, url: &str) -> Option<engines::Found> {
         println!("   {}", io.dim("a URL starts with http:// or https://"));
         return None;
     }
-    let client = reqwest::Client::builder()
+    let client = kmplify_node::tls::http_client()
         .timeout(std::time::Duration::from_secs(4))
         .build()
         .unwrap_or_default();
@@ -858,7 +858,7 @@ async fn probe_custom(io: &Io, url: &str) -> Option<engines::Found> {
 
 /// The catalog key this fabric signs with, from the endpoint that publishes it.
 async fn fetch_function_key(gateway: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
+    let client = kmplify_node::tls::http_client()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;

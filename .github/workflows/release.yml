@@ -104,9 +104,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      # musl-gcc is also what compiles AWS-LC (aws-lc-sys, the rustls crypto
+      # provider with post-quantum key exchange, src/tls.rs) for the static
+      # binaries; cmake is there in case aws-lc-sys falls back to its CMake
+      # build on a runner image.
       - name: musl linker
         if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools cmake
       - name: Build
         run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features }}
       - name: Name the artifact after its version and target

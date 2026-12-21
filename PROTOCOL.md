@@ -840,6 +840,35 @@ The node decrypts. This is not zero knowledge and not confidential computing. Th
 sentence it supports is "the relay cannot read it", and only for traffic that is
 actually sealed.
 
+### v5.1: suite 2, post-quantum hybrid (X-Wing)
+
+Against "harvest now, decrypt later": a relay that records suite 1 requests today could
+open them once X25519 falls to a quantum computer. Suite 2 is the same envelope with the
+KEM swapped for **X-Wing** (draft-connolly-cfrg-xwing-kem-11: X25519 + ML-KEM-768,
+FIPS 203, combined with SHA3-256; HPKE KEM id `0x647a`), so a request stays sealed while
+EITHER of the two holds.
+
+- **HPKE** base mode, suite id `HPKE || 0x647a || 0x0001 || 0x0002` (X-Wing,
+  HKDF-SHA256, AES-256-GCM). `enc` is the 1120 byte X-Wing ciphertext, the public key
+  1216 bytes. `info` = `KMPLIFY-ENV-v2|<node identity pubkey>|<key_id>|<lane>`, the
+  answer key `Export("KMPLIFY-ENV-v2 response", 32)`. `aad`, the answer chunks, `ts`
+  and the replay rule are suite 1's.
+- **Hello** `"envelope_pq": {"suite":2,"enc_pubkey","key_id","pubkey","ts","sig"}`
+  BESIDE the unchanged `envelope`: same KIP-1 purpose `node-encryption-key`, `"suite":2`
+  inside the signed canonical JSON (keys sorted), `key_id` = first 8 bytes of
+  SHA-256 over the 1216 byte key, hex. An older gateway ignores the key and keeps
+  routing suite 1.
+- **Sealed request** `"sealed": {"suite": 2, "key_id": <the envelope_pq key id>, ...}`.
+  A node without a suite 2 key answers `envelope_unsupported`; a stale key id
+  `envelope_key_changed`, exactly as for suite 1.
+- **Consumers** seal with suite 2 whenever the node offers it and its attestation
+  verifies against the node identity they hold, and fall back to suite 1 only when it is
+  not offered. A consumer that must not fall back refuses instead (the reference client's
+  `pq="required"`): a relay that strips `envelope_pq` is otherwise a downgrade.
+- **Keys** `envelope_key.json` holds `seed` (suite 1) and `seed_pq` (suite 2, the 32 byte
+  X-Wing seed). A file from before v5.1 gains `seed_pq` and keeps `seed`.
+- What stays classical: the identity key and the attestation signature (Ed25519).
+
 ## Protocol v5.5: trusted node baseline and operator session
 
 ### `security`: the node's own baseline check
@@ -991,6 +1020,7 @@ was added without a protocol bump.
 | `worker_version` | always | v2.7 | The build of this crate |
 | `protocol` | always | v4 | Node-link level, `4` |
 | `envelope` | always (null without an identity key) | v5 | Encryption key attested by the identity key |
+| `envelope_pq` | always (null without an identity key or a stored second key) | v5.1 | Post-quantum hybrid (X-Wing) encryption key, suite 2, attested by the identity key |
 | `catalog_version` | always | | Highest signed workload catalog held, `0` when none is trusted |
 | `binary_frames` | always | v4 | Bulk frames may arrive as binary messages |
 | `os` | always | | `macos`, `linux`, `windows` (from the compiler) |

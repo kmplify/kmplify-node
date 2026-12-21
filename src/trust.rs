@@ -242,7 +242,7 @@ pub fn next_poll(view: &FabricView) -> Duration {
 /// online, then every [`FABRIC_POLL_INTERVAL`] or when [`refresh_now`] asks.
 /// Logs a line when the fabric's verdict changes, so the terminal says it too.
 pub async fn poll_loop(gateway: String, mut stop: tokio::sync::watch::Receiver<bool>) {
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap_or_default();
