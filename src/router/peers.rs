@@ -22,7 +22,7 @@ const FORGET_AFTER_MS: u64 = 120_000;
 const MAX_REPORT: usize = 64 * 1024;
 
 fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::tls::http_client()
         .timeout(FETCH_TIMEOUT)
         // Never follow a redirect: the signed answer must come from the
         // address that was asked.
@@ -38,7 +38,7 @@ pub fn tls_client(
     key: &ClusterKey,
 ) -> Result<reqwest::Client, String> {
     let cfg = super::tls::client_config(identity, key)?;
-    reqwest::Client::builder()
+    crate::tls::http_client()
         .timeout(FETCH_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

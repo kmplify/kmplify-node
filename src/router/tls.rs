@@ -146,8 +146,10 @@ impl BoundIdentity {
     }
 }
 
+/// aws-lc-rs with the hybrid X25519MLKEM768 key exchange first (see
+/// [`crate::tls`]): members on one LAN also agree keys post-quantum.
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::tls::provider()
 }
 
 /// Accepts exactly the certificates the cluster key vouches for. The same

@@ -520,7 +520,7 @@ mod tests {
         }
         let addr: SocketAddr = listening.parse().expect("listening");
         assert!(addr.ip().is_loopback(), "{addr}");
-        let client = reqwest::Client::new();
+        let client = crate::tls::new_http_client();
         let url = format!("http://{addr}{NODE_INFO_PATH}");
         let unsigned = client.get(&url).send().await.unwrap();
         assert_eq!(unsigned.status().as_u16(), 401);
@@ -800,7 +800,7 @@ mod tests {
         assert!(connector.connect(name, tcp).await.is_err());
 
         // v1, signed plain HTTP, still answers on the same port.
-        let plain = reqwest::Client::new();
+        let plain = crate::tls::new_http_client();
         let v1 = super::super::peers::fetch(&plain, &key, "127.0.0.1", addr.port(), false)
             .await
             .expect("v1 still answers");
@@ -905,7 +905,7 @@ mod tests {
         assert_eq!((status, b["field"].as_str()), (400, Some("router-allow")));
         assert_eq!(crate::settings::Settings::load(&dir).router_allow, None);
         // Plain v1 on the same port: refused.
-        let (status, b) = send(reqwest::Client::new(), "http", body).await;
+        let (status, b) = send(crate::tls::new_http_client(), "http", body).await;
         assert_eq!((status, b["error"].as_str()), (403, Some("tls_required")));
         // The audit: node log (the Logs view), router log, audit file.
         let fp = key.fingerprint();

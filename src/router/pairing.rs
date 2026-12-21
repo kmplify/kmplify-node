@@ -634,7 +634,7 @@ async fn post<T: Serialize, R: for<'de> Deserialize<'de>>(
 /// Join the cluster of the device at `target` with `pin`. One attempt.
 pub async fn join(target: SocketAddr, pin: &str, my_name: &str) -> Result<Joined, String> {
     let pin = parse_pin(pin)?;
-    let client = reqwest::Client::builder()
+    let client = crate::tls::http_client()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()

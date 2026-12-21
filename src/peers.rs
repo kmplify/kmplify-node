@@ -97,7 +97,7 @@ pub fn credential(creds_path: &Path) -> Option<crate::fabric_worker::Credentials
 }
 
 fn client(timeout: std::time::Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::tls::http_client()
         .timeout(timeout)
         .build()
         .unwrap_or_default()

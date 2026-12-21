@@ -4,7 +4,10 @@
 # Ubuntu, Debian, openSUSE, CachyOS/Arch, Alpine, anything with a kernel.
 # The musl target links everything statically and the crate is OpenSSL-free
 # (rustls throughout), so there is no glibc version or system library to
-# disagree about.
+# disagree about. rustls runs on aws-lc-rs (post-quantum X25519MLKEM768,
+# src/tls.rs), whose AWS-LC is C compiled into the binary by aws-lc-sys:
+# that needs the C compiler and musl-dev below, nothing else (no cmake, no
+# Go, no NASM on these targets; checked with this file, 2026-12-21).
 #
 #   docker build -f packaging/Dockerfile.node-build -o dist-node .
 #   -> dist-node/kmplify-node

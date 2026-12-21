@@ -45,6 +45,7 @@ pub mod settings;
 pub mod startup;
 pub mod status;
 pub mod summary;
+pub mod tls;
 pub mod trust;
 pub mod vectors;
 #[cfg(any(
