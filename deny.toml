@@ -33,6 +33,15 @@ deny = []
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+    # curve25519-dalek AVX-512 backend miscomputes scalar multiplication on
+    # attacker-chosen points. We lock 4.1.3, where that backend is only
+    # selected on a NIGHTLY compiler; every build of this crate (CI, release,
+    # packaging) uses stable, so the serial/AVX2 backends run and are
+    # unaffected. No fixed release exists yet (all of 1.1.0-5.0.0 listed).
+    # Drop this once a fixed curve25519-dalek ships. Added 2026-12-22.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs nightly in 4.1.3; all builds use stable" },
+]
 
 [sources]
 unknown-registry = "deny"
